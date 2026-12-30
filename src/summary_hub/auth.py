@@ -1,4 +1,4 @@
-"""Web sign-in on the AoN Sign-In Spec 2.1.0 (vendored module in ./aon_signin).
+"""Web sign-in on the AoN Sign-In Spec 2.2.0 (vendored module in ./aon_signin).
 
 One account. Its name comes from AUTH_USERNAME (default aon0829); it is the admin (S-ACCT-1, S-ACCT-3).
 No password ships with the app (S-ACCT-2): the first password is set with a one-time setup code that
@@ -25,12 +25,14 @@ import os
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from .aon_signin import (
+    Attempt,
     Limiter,
     SetupBusyError,
     SetupCode,
@@ -102,6 +104,17 @@ class FileStore:
                 data["security"] = new
             self.auth._save(data)
             return True
+
+
+@contextmanager
+def given_back_on_error(attempt: Attempt) -> Iterator[None]:
+    """For the check of a password or code. An exception in it is no answer about them, so the counted try is taken
+    back (S-RATE-5)."""
+    try:
+        yield
+    except Exception:
+        attempt.give_back()
+        raise
 
 
 @dataclass
@@ -179,7 +192,8 @@ class Auth:
         if not local:
             return "the first login is allowed only from the local network"
         key = limit_key(client, self.user)
-        if self.limiter.blocked(key):
+        attempt = self.limiter.attempt(key)
+        if attempt is None:
             return "too many tries; wait 15 minutes"
 
         def save():
@@ -197,13 +211,13 @@ class Auth:
                 self._save(data)
 
         try:
-            ok = self.setup.use(code, save)
+            with given_back_on_error(attempt):
+                ok = self.setup.use(code, save)
         except ClaimError as e:
             return str(e)
         except SetupBusyError:
             return "another first login is running; try again in a moment"
         if not ok:
-            self.limiter.fail(key)
             log(f"setup failed user={self.user} client={client} reason=wrong setup code")
             self.ensure_setup()
             return "wrong setup code (it is printed in the server log)"
@@ -212,68 +226,83 @@ class Auth:
         return None
 
     # -- sign-in (S-PASS-3, S-PASS-5, S-RATE-*) --
-    def login(self, user: str, password: str, client: str) -> tuple[str | None, str]:
-        """Returns (session token, "") or (None, message). The message never says whether the user exists.
-        With the second step on, a right password returns (None, STEP) and makes no session: the try stays
-        counted until the code is right (S-2FA-5); call self.two.begin_step next."""
+    def login(self, user: str, password: str, client: str) -> tuple[str | None, str, Attempt | None]:
+        """Returns (session token, "", the counted try) or (None, message, the counted try). The message never
+        says whether the user exists. The try is counted before the slow check (S-RATE-5).
+        With the second step on, a right password returns STEP as the message and makes no session: the try
+        stays counted until the code is right (S-2FA-5). Call self.two.begin_step(client, counted=True) next,
+        and give the try back when it answers BUSY."""
         name = user.strip()
         key = limit_key(client, name)
-        if self.limiter.blocked(key):
+        attempt = self.limiter.attempt(key)
+        if attempt is None:
             log(f"login refused user={name!r} client={client} reason=rate limit")
-            return None, "too many tries; wait 15 minutes"
-        stored = self._stored_hash(self._load())
-        if name.lower() != self.user.lower() or not stored:
-            verify_dummy(password)
-            ok, rehash = False, False
-            reason = "unknown user" if stored else "no password set"
-        else:
-            ok, rehash = verify(password, stored)
-            reason = "wrong password"
+            return None, "too many tries; wait 15 minutes", None
+        with given_back_on_error(attempt):
+            stored = self._stored_hash(self._load())
+            if name.lower() != self.user.lower() or not stored:
+                verify_dummy(password)
+                ok, rehash = False, False
+                reason = "unknown user" if stored else "no password set"
+            else:
+                ok, rehash = verify(password, stored)
+                reason = "wrong password"
+            if ok and rehash:
+                new_hash = hash_password(password)
+                with self._lock:
+                    data = self._load()
+                    if self._stored_hash(data) == stored:
+                        self._put_hash(data, new_hash)
+                        self._save(data)
+                log(f"password hash upgraded to argon2id user={self.user}")
+            second_step = ok and self.security.is_on()
         if not ok:
-            self.limiter.fail(key)
             log(f"login failed user={name!r} client={client} reason={reason}")
-            return None, "wrong user or password"
-        if rehash:
-            new_hash = hash_password(password)
-            with self._lock:
-                data = self._load()
-                if self._stored_hash(data) == stored:
-                    self._put_hash(data, new_hash)
-                    self._save(data)
-            log(f"password hash upgraded to argon2id user={self.user}")
-        if self.security.is_on():
-            return None, STEP
+            return None, "wrong user or password", attempt
+        if second_step:
+            return None, STEP, attempt
         self.limiter.success(key)
         log(f"login ok user={self.user} client={client}")
-        return self.make_session(), ""
+        return self.make_session(), "", attempt
 
     def confirm_owner(self, client: str, password: str, code: str, backup_ok: bool = True) -> str | None:
         """Password plus a current code (or a backup code when backup_ok) for a change to the second step or
-        the SSO link. Returns an error message, or None when both are right. Wrong tries count in the limiter."""
+        the SSO link. Returns an error message, or None when both are right. Wrong tries count in the limiter;
+        a right answer neither counts nor clears it."""
         key = limit_key(client, self.user)
-        if self.limiter.blocked(key):
+        attempt = self.limiter.attempt(key)
+        if attempt is None:
             return "too many tries; wait 15 minutes"
-        stored = self._stored_hash(self._load())
-        if not stored or not verify(password, stored)[0]:
-            self.limiter.fail(key)
+        with given_back_on_error(attempt):
+            stored = self._stored_hash(self._load())
+            right = bool(stored) and verify(password, stored)[0]
+            second_step = right and self.security.is_on()
+            kind = self.security.check(code, backup_ok=backup_ok) if second_step else ""
+        if not right:
             log(f"security change refused user={self.user} client={client} reason=wrong password")
             return "the password is wrong"
-        if self.security.is_on():
-            kind = self.security.check(code, backup_ok=backup_ok)
+        if second_step:
             if not kind:
-                self.limiter.fail(key)
                 log(f"security change refused user={self.user} client={client} reason=wrong code")
                 return ("that code is not right" if backup_ok
                         else "that authenticator code is not right (a backup code does not work here)")
             if kind == "backup code":
                 log(f"backup code used user={self.user} client={client}")
+        attempt.give_back()
         return None
 
-    def change_password(self, old: str, new: str, keep_token: str | None = None) -> str | None:
-        """Ends every other session of the account (S-SESS-4)."""
-        stored = self._stored_hash(self._load())
-        if not stored or not verify(old, stored)[0]:
+    def change_password(self, client: str, old: str, new: str, keep_token: str | None = None) -> str | None:
+        """Ends every other session of the account (S-SESS-4). A wrong current password counts in the limiter."""
+        attempt = self.limiter.attempt(limit_key(client, self.user))
+        if attempt is None:
+            return "too many tries; wait 15 minutes"
+        with given_back_on_error(attempt):
+            stored = self._stored_hash(self._load())
+            right = bool(stored) and verify(old, stored)[0]
+        if not right:
+            log(f"password change refused user={self.user} client={client} reason=wrong password")
             return "the current password is wrong"
+        attempt.give_back()
         if err := check_policy(new):
             return err
         new_hash = hash_password(new)

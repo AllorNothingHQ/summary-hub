@@ -613,11 +613,12 @@ def create_app(s: Settings | None = None, *, start_worker: bool = True, workers:
     @app.post("/login")
     def login(request: Request, user: str = Form(""), password: str = Form("")):
         who = client(request)[0]
-        token, msg = auth.login(user, password, who)
+        token, msg, attempt = auth.login(user, password, who)
         if msg == STEP:                    # S-2FA-5: no session until the code is right
             auth.end_session(request.cookies.get(COOKIE))
-            begun = auth.two.begin_step(who)
+            begun = auth.two.begin_step(who, counted=True)
             if begun.result == BUSY:       # too many second steps are waiting: no session, no token
+                attempt.give_back()
                 return page("login.html", request, 503, nav=False, user=user, msg=begun.message, sso=s.sso.enabled)
             return step_page(request, begun.token)
         if not token:
@@ -1383,7 +1384,7 @@ def create_app(s: Settings | None = None, *, start_worker: bool = True, workers:
     def password(request: Request, old: str = Form(""), new: str = Form(""), new2: str = Form("")):
         if new != new2:
             return back("/settings", "the two new passwords are not the same")
-        if err := auth.change_password(old, new, keep_token=request.cookies.get(COOKIE)):
+        if err := auth.change_password(client(request)[0], old, new, keep_token=request.cookies.get(COOKIE)):
             return back("/settings", err)
         return back("/settings", "password changed; every other session is signed out")   # S-SESS-4
 
