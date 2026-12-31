@@ -258,7 +258,11 @@ def scan_inbox(cat: Catalog, inbox: Path, *, wait_stable: bool = True, settings=
             res.add(state)
             cat.inbox_mark(str(p), st.st_size, st.st_mtime, item_id)
         elif suffix in (".txt", ".csv", ".url"):
-            sub = enqueue_many(cat, read_link_list(p.read_text(encoding="utf-8", errors="replace")), "inbox-list")
+            lines = read_link_list(p.read_text(encoding="utf-8", errors="replace"))
+            links = [(u, title) for u, title in lines if sources.is_url(u)]
+            if len(links) < len(lines):     # a list can come from the web upload: never open server files it names
+                log.warning("%s: ignored %d line(s) without a link", p.name, len(lines) - len(links))
+            sub = enqueue_many(cat, links, "inbox-list")
             res.queued += sub.queued
             res.already_done += sub.already_done
             res.already_queued += sub.already_queued
