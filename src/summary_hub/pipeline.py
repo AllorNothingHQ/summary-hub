@@ -33,6 +33,11 @@ class Outcome:
 @dataclass
 class Spend:
     usd: float = 0.0
+    prior: float = 0.0     # what earlier attempts at the same item cost
+
+    @property
+    def total(self) -> float:
+        return round(self.prior + self.usd, 6)
 
     def add(self, s: Settings, model: str, usage: dict):
         self.usd += cost_usd(s, model, usage)
@@ -234,7 +239,7 @@ def run_item(s: Settings, ai: AIClient, cat: library.Catalog, row, *, force: boo
     item_id, target = row["id"], row["source"]
     is_url = sources.is_url(target)
     work = s.work_dir / f"item-{item_id}"
-    spend = Spend()
+    spend = Spend(prior=row["cost_usd"] or 0.0)
     course = row["course"] if "course" in row.keys() else None
     try:
         if course and courses.kind_of(cat, course) == "book":
@@ -293,7 +298,7 @@ def run_item(s: Settings, ai: AIClient, cat: library.Catalog, row, *, force: boo
         path = library.write_unique(path, library.render_note(meta=meta, note=note, transcript=transcript))
 
         cat.update(item_id, status="done", note_path=str(path), models=models, usage=usage, error=None,
-                   cost_usd=round(spend.usd, 6), cleanup="pending" if item.downloaded else "keep")
+                   cost_usd=spend.total, cleanup="pending" if item.downloaded else "keep")
         # keep the downloaded media (deleted only after approval); drop temp files
         for p in work.glob("*"):
             if p != item.path and p.is_file():
@@ -307,7 +312,7 @@ def run_item(s: Settings, ai: AIClient, cat: library.Catalog, row, *, force: boo
         retry, msg = classify_error(e)
         log.warning("item %s (%s) failed: %s", item_id, target, msg)
         if spend.usd:
-            cat.update(item_id, cost_usd=round(spend.usd, 6))
+            cat.update(item_id, cost_usd=spend.total)
         state = cat.fail(item_id, msg, retry=retry)
         return Outcome(state, None, msg)
 
@@ -335,7 +340,7 @@ def _run_chapter(s: Settings, ai: AIClient, cat: library.Catalog, row, spend: Sp
     # transcript="" : the note holds the summary, never the book's full text
     path = library.write_unique(path, library.render_note(meta=meta, note=note, transcript=""))
     cat.update(row["id"], status="done", note_path=str(path), models=models, usage=usage, error=None,
-               cost_usd=round(spend.usd, 6), cleanup="keep")
+               cost_usd=spend.total, cleanup="keep")
     return Outcome("done", path)
 
 

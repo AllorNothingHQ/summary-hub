@@ -501,7 +501,8 @@ class Catalog:
         row = self.get(item_id)
         if not row or row["status"] != "failed":
             return False
-        self.update(item_id, status="queued", attempts=0, next_try=None, error=None)
+        # finished is cleared so that new spending counts today, not on the day the item failed
+        self.update(item_id, status="queued", attempts=0, next_try=None, error=None, finished=None)
         if row["course"]:
             c = self.course_get(row["course"])
             if c and c["status"] != "lessons":

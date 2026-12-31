@@ -143,6 +143,10 @@ def run(s: Settings, *, workers: int = 2, watch: bool = False, inbox_every: int 
             t.start()
         last_scan = time.time()
         while any(t.is_alive() for t in threads):
+            if stop.is_set():       # stop.wait() no longer waits now: let the current items finish
+                for t in threads:
+                    t.join()
+                break
             stop.wait(1)
             if watch and not stop.is_set() and time.time() - last_scan >= inbox_every:
                 last_scan = time.time()

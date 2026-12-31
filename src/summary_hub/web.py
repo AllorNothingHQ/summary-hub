@@ -49,6 +49,8 @@ class WorkerControl:
         self.s, self.workers = s, workers
         self.thread: threading.Thread | None = None
         self.stop_event = threading.Event()
+        self._lock = threading.Lock()      # guards thread, stop_event and _again
+        self._again = False                # start was pressed while the last run still finishes its items
         self.started: float | None = None
         self._index = None
         self._ai = None
@@ -120,26 +122,46 @@ class WorkerControl:
 
     @property
     def running(self) -> bool:
-        return bool(self.thread and self.thread.is_alive())
+        thread = self.thread               # _run may clear it between two reads
+        return bool(thread and thread.is_alive())
+
+    @property
+    def pausing(self) -> bool:
+        """Stopping after the current items, with no new start asked for."""
+        return self.running and self.stop_event.is_set() and not self._again
 
     def start(self):
-        if self.running:
-            return
-        self.stop_event = threading.Event()
-        self.thread = threading.Thread(target=self._run, name="summary-hub-runner", daemon=True)
-        self.started = time.time()
-        self.thread.start()
+        with self._lock:
+            if self.running:
+                # A second run now would queue the items in progress again, so wait for this one to end.
+                self._again = self.stop_event.is_set()
+                return
+            self.stop_event = threading.Event()
+            self.thread = threading.Thread(target=self._run, name="summary-hub-runner", daemon=True)
+            self.started = time.time()
+            self.thread.start()
 
     def _run(self):
-        try:
-            runner.run(self.s, workers=self.workers, watch=True, stop=self.stop_event)
-        except Exception:  # noqa: BLE001 - keep the web UI up and show the state
-            log.exception("queue runner stopped with an error")
+        while True:
+            try:
+                runner.run(self.s, workers=self.workers, watch=True, stop=self.stop_event)
+            except Exception:  # noqa: BLE001 - keep the web UI up and show the state
+                log.exception("queue runner stopped with an error")
+            with self._lock:
+                if not self._again:
+                    self.thread = None     # from here on start() makes a new thread
+                    return
+                self._again = False
+                self.stop_event = threading.Event()
+                self.started = time.time()
 
     def stop(self, wait: float = 0):
-        self.stop_event.set()
-        if wait and self.thread:
-            self.thread.join(wait)
+        with self._lock:
+            self._again = False
+            self.stop_event.set()
+            thread = self.thread
+        if wait and thread:
+            thread.join(wait)
 
 
 # -- templates -----------------------------------------------------------------
@@ -266,7 +288,7 @@ Move the old catalog over (<code>summary-hub import-catalog</code>) or release t
 <div class="card"><div class="stats">
 {% for k, v in counts %}<div class="stat"><span class="muted">{{ k }}</span><b>{{ v }}</b></div>{% endfor %}
 <div class="stat"><span class="muted">spent today</span><b>${{ "%.4f"|format(spent) }}</b><span class="muted">of ${{ "%.2f"|format(budget) }}</span></div>
-<div class="stat"><span class="muted">workers</span><b class="{{ 'ok' if running else 'bad' }}">{{ "running" if running else "paused" }}</b></div>
+<div class="stat"><span class="muted">workers</span><b class="{{ 'ok' if running else ('muted' if pausing else 'bad') }}">{{ "running" if running else ("pausing" if pausing else "paused") }}</b></div>
 </div>
 <p style="margin:12px 0 0"><form class="inline" method="post" action="/worker/{{ 'pause' if running else 'resume' }}">
 <button class="plain">{{ "Pause after current items" if running else "Resume" }}</button></form>
@@ -814,9 +836,11 @@ def create_app(s: Settings | None = None, *, start_worker: bool = True, workers:
             due, later = cat.pending_count()
             order = ["queued", "running", "done", "skipped", "failed"]
             from .runner import inbox_held
+            pausing = control.pausing
             return page("queue.html", request, title="Queue", held=inbox_held(s, cat), rows=recent, groups=groups,
                         counts=[(k, counts.get(k, 0)) for k in order], spent=cat.spent_today(),
-                        budget=s.daily_usd_max, running=control.running, due=due, later=later)
+                        budget=s.daily_usd_max, running=control.running and not pausing,
+                        pausing=pausing, due=due, later=later)
         finally:
             cat.close()
 
