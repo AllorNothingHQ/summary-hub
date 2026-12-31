@@ -288,7 +288,7 @@ Move the old catalog over (<code>summary-hub import-catalog</code>) or release t
 <div class="card"><div class="stats">
 {% for k, v in counts %}<div class="stat"><span class="muted">{{ k }}</span><b>{{ v }}</b></div>{% endfor %}
 <div class="stat"><span class="muted">spent today</span><b>${{ "%.4f"|format(spent) }}</b><span class="muted">of ${{ "%.2f"|format(budget) }}</span></div>
-<div class="stat"><span class="muted">workers</span><b class="{{ 'ok' if running else 'bad' }}">{{ "running" if running else ("pausing" if pausing else "paused") }}</b></div>
+<div class="stat"><span class="muted">workers</span><b class="{{ 'ok' if running else ('muted' if pausing else 'bad') }}">{{ "running" if running else ("pausing" if pausing else "paused") }}</b></div>
 </div>
 <p style="margin:12px 0 0"><form class="inline" method="post" action="/worker/{{ 'pause' if running else 'resume' }}">
 <button class="plain">{{ "Pause after current items" if running else "Resume" }}</button></form>

@@ -89,7 +89,7 @@ def test_queue_page_offers_resume_while_pausing(tmp_path, monkeypatch):
         assert 'action="/worker/pause"' in rig.c.get("/").text
         rig.press("pause")
         page = rig.c.get("/").text
-        assert 'action="/worker/resume"' in page and "pausing" in page
+        assert 'action="/worker/resume"' in page and '<b class="muted">pausing</b>' in page
         rig.press("resume")
         assert 'action="/worker/pause"' in rig.c.get("/").text
     finally:
